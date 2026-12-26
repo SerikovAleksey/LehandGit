@@ -4,6 +4,10 @@ extension Notification.Name {
   static let repositoryChanged = Notification.Name("LehandGitRepositoryChanged")
 }
 
+extension Operation {
+  fileprivate var hasRemoteOptions: Bool { self == .push || self == .fetch || self == .pull }
+}
+
 struct Dialog: View {
   let git: Git
   let op: Operation
@@ -45,18 +49,27 @@ struct Dialog: View {
         Spacer()
         if busy { ProgressView().controlSize(.small) }
         Label(branch, systemImage: "arrow.triangle.branch").font(.headline)
-      }
+      }.lineLimit(1)
       Divider()
-      if let revision {
-        Text(String(revision.id.prefix(12)) + "   " + revision.subject).font(.body.monospaced())
-          .lineLimit(3).textSelection(.enabled)
-      }
-      if op == .commit { commitView } else { optionsView }
-      if !error.isEmpty {
+      if op.hasRemoteOptions {
+        // Branch and tag controls can appear after the window has been sized.
         ScrollView {
-          Text(error).foregroundStyle(.red).textSelection(.enabled).frame(
-            maxWidth: .infinity, alignment: .leading)
-        }.frame(maxHeight: 74)
+          VStack(alignment: .leading, spacing: 12) {
+            revisionLabel
+            optionsView
+          }.frame(maxWidth: .infinity, alignment: .leading)
+        }.scrollBounceBehavior(.basedOnSize)
+      } else {
+        revisionLabel
+        if op == .commit { commitView } else { optionsView }
+      }
+      if !error.isEmpty {
+        let message = Text(error).foregroundStyle(.red).textSelection(.enabled)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        ViewThatFits(in: .vertical) {
+          message.fixedSize(horizontal: false, vertical: true)
+          ScrollView { message }
+        }.frame(maxHeight: 74).fixedSize(horizontal: false, vertical: true)
       }
       Divider()
       HStack {
@@ -75,7 +88,7 @@ struct Dialog: View {
               && (plan.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || (plan.paths.isEmpty && !plan.amend)))
         )
-      }
+      }.fixedSize(horizontal: false, vertical: true)
     }.padding(18).disabled(busy).frame(
       minWidth: op == .commit ? 800 : 530, idealWidth: op == .commit ? 940 : 580,
       minHeight: op == .commit ? 570 : 260
@@ -88,6 +101,12 @@ struct Dialog: View {
       Button("Отмена", role: .cancel) {}
     } message: {
       Text(preview)
+    }
+  }
+  @ViewBuilder private var revisionLabel: some View {
+    if let revision {
+      Text(String(revision.id.prefix(12)) + "   " + revision.subject).font(.body.monospaced())
+        .lineLimit(3).textSelection(.enabled)
     }
   }
   var filtered: [CommitFile] {
@@ -199,7 +218,7 @@ struct Dialog: View {
               }.fixedSize()
             }
           }
-        }.padding(8)
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
       }
       if op == .push {
         pushOptions
@@ -478,9 +497,12 @@ extension Delegate {
         git: git, op: op, revision: revision, close: { [weak w] in w?.close() },
         diff: { [weak self] view in self?.window(view.path + " — Diff", view) }))
     w.title = op.rawValue + " — " + git.root.lastPathComponent
+    let availableHeight = (NSScreen.main?.visibleFrame.height ?? 760) - 60
     if op == .commit {
-      w.setContentSize(
-        NSSize(width: 930, height: min(660, (NSScreen.main?.visibleFrame.height ?? 760) - 60)))
+      w.setContentSize(NSSize(width: 930, height: min(660, availableHeight)))
+    } else if op.hasRemoteOptions {
+      let height: CGFloat = op == .pull || revision != nil ? 460 : 420
+      w.setContentSize(NSSize(width: 580, height: min(height, availableHeight)))
     }
     w.center()
     w.makeKeyAndOrderFront(nil)
