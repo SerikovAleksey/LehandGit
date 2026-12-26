@@ -176,6 +176,8 @@ struct Options {
   var ignored = false
   var prune = false
   var tags = false
+  var pushTag = ""
+  var tagsOnly = false
   var dry = false
   var switchAfter = true
   var reset = "--mixed"
@@ -183,7 +185,8 @@ struct Options {
   func command(_ op: Operation, _ revision: Revision?) throws -> [String] {
     let id = revision?.id ?? "HEAD"
     let line = (revision?.parents.count ?? 0) > 1 ? ["-m", String(mainline)] : []
-    guard !name.hasPrefix("-"), !ref.hasPrefix("-"), !remote.hasPrefix("-") else {
+    let onlyTags = op == .push && tags && tagsOnly
+    guard !name.hasPrefix("-"), onlyTags || !ref.hasPrefix("-"), !remote.hasPrefix("-") else {
       throw Failure("Проверьте имя.")
     }
     switch op {
@@ -215,11 +218,24 @@ struct Options {
       }
       return args
     case .push:
-      guard (remote.isEmpty && revision == nil) || (!remote.isEmpty && !ref.isEmpty) else {
-        throw Failure("Выберите удалённый репозиторий и ветку.")
+      if remote.isEmpty && revision == nil && !tags { return ["push"] }
+      guard !remote.isEmpty else { throw Failure("Выберите сервер.") }
+      var args = ["push"]
+      if tags {
+        guard !pushTag.isEmpty else { throw Failure("Выберите тег или все локальные теги.") }
+        args.append(pushTag == "*" ? "--tags" : "--no-follow-tags")
       }
-      if remote.isEmpty && revision == nil { return ["push"] }
-      return ["push", remote, id + ":refs/heads/" + ref]
+      args.append(remote)
+      // An explicit tag refspec or --tags suppresses Git's default branch push.
+      if !onlyTags {
+        guard !ref.isEmpty else { throw Failure("Выберите удалённую ветку.") }
+        args.append(id + ":refs/heads/" + ref)
+      }
+      if tags && pushTag != "*" {
+        let tag = "refs/tags/" + pushTag
+        args.append(tag + ":" + tag)
+      }
+      return args
     case .merge, .rebase:
       let base = target.isEmpty ? revision?.id : target
       guard let base, !base.hasPrefix("-") else { throw Failure("Выберите ветку.") }

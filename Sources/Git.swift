@@ -221,12 +221,14 @@ extension Git {
       ["pull", "switch", "merge", "rebase", "reset", "revert", "cherry-pick", "commit"].contains(
         operation) ? head : nil
     if operation == "push" {
-      let refspec = args.last ?? ""
-      let source =
-        refspec.contains(":") ? String(refspec.split(separator: ":").first ?? "HEAD") : "HEAD"
-      if let paths = try? run([
-        "log", "--format=", "--name-only", "-z", source, "--not", "--remotes", "--",
-      ]) {
+      var sources = args.compactMap { arg in
+        arg.range(of: ":refs/").map { String(arg[..<$0.lowerBound]) }
+      }
+      if args.contains("--tags") { sources.append("--tags") }
+      if sources.isEmpty { sources = ["HEAD"] }
+      if let paths = try? run(
+        ["log", "--format=", "--name-only", "-z"] + sources + ["--not", "--remotes", "--"]
+      ) {
         files(
           Array(Set(paths.split(separator: "\0").map(String.init))).sorted(),
           "Файлы локальных коммитов (по известным remote-tracking ссылкам)")

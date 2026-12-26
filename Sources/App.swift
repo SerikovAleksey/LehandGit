@@ -165,6 +165,7 @@ struct Project: View {
   @State private var revisions = [Revision]()
   @State private var graph = [GraphRow]()
   @State private var files = [String]()
+  @State private var selectedFile: String?
 
   @State private var selected: String?
   @State private var detail = ""
@@ -238,7 +239,6 @@ struct Project: View {
       }
       .onChange(of: selected) {
         if let selected, selected != workingTree { comparisonBase = nil }
-        files = []
         showRevision()
       }
 
@@ -255,9 +255,7 @@ struct Project: View {
             Spacer()
             Button("Сравнить") {
               comparing = false
-              comparisonBase = compareRef
-              selected = workingTree
-              showRevision()
+              selectWork(base: compareRef)
             }.keyboardShortcut(.defaultAction)
           }
         }.padding(24).frame(width: 490)
@@ -317,32 +315,61 @@ struct Project: View {
             rows: graph, search: search, actions: actionCodes, localIDs: locals,
             invoke: { op, revision in
               if op == .compare {
-                comparisonBase = revision.id
-                selected = workingTree
-                showRevision()
+                selectWork(base: revision.id)
               } else {
                 showDialog(op, revision)
               }
             }, selected: $selected)
         }.frame(minHeight: 210, idealHeight: 390)
         HSplitView {
-          List {
-            Text("Все изменения (\(files.count))").bold()
-            ForEach(files, id: \.self) { file in
-              Button {
-                fileDiff(file)
-              } label: {
-                HStack(spacing: 6) {
-                  Text(String(file.prefix(1))).monospaced().bold().foregroundStyle(
-                    file.hasPrefix("A") ? Color.green : file.hasPrefix("D") ? Color.red : Color.blue
-                  )
-                  Text(String(file.dropFirst(2))).lineLimit(1).truncationMode(.middle).help(file)
-                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-              }.buttonStyle(.plain)
-            }
-          }.frame(minWidth: 160, idealWidth: 245, maxWidth: 360)
-          output
+          fileList.frame(minWidth: 160, idealWidth: 245, maxWidth: 300)
+          if let selectedFile, let diff = fileDiff(selectedFile, inline: true) {
+            diff.id(selectedFile)
+          } else {
+            VStack(alignment: .leading, spacing: 0) {
+              if !files.isEmpty {
+                Label(
+                  "Выберите файл слева. Двойной щелчок откроет сравнение версий.",
+                  systemImage: "doc.text.magnifyingglass"
+                )
+                .foregroundStyle(.secondary).padding(12)
+              }
+              ScrollView {
+                Text(verbatim: detail).textSelection(.enabled).padding(12)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+              }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+              .background(Color(nsColor: .textBackgroundColor))
+          }
         }.frame(minHeight: 140)
+      }
+    }
+  }
+  var fileList: some View {
+    VStack(spacing: 0) {
+      HStack {
+        Text("Файлы").font(.headline)
+        Spacer()
+        Text("\(files.count)").foregroundStyle(.secondary).monospacedDigit()
+      }.padding(.horizontal, 12).frame(height: 34)
+      Divider()
+      List(files, id: \.self, selection: $selectedFile) { file in
+        let path = String(file.dropFirst(2))
+        HStack(spacing: 6) {
+          Text(String(file.prefix(1))).monospaced().bold().foregroundStyle(
+            file.hasPrefix("A") || file.hasPrefix("?")
+              ? Color.green
+              : file.hasPrefix("D") ? Color.red : Color.blue)
+          Text(verbatim: path).lineLimit(1).truncationMode(.middle)
+        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+          .help(path).tag(file)
+      }
+      .contextMenu(forSelectionType: String.self) { entries in
+        if let file = entries.first, let diff = fileDiff(file) {
+          Button("Открыть сравнение") { openDiff(diff) }
+        }
+      } primaryAction: { entries in
+        if let file = entries.first, let diff = fileDiff(file) { openDiff(diff) }
       }
     }
   }
@@ -398,7 +425,9 @@ struct Project: View {
 
   var workingRow: some View {
     HStack(spacing: 8) {
-      Button(action: selectWork) {
+      Button {
+        selectWork()
+      } label: {
         HStack(spacing: 8) {
           Image(systemName: "folder.badge.gearshape").foregroundStyle(Color.accentColor)
           Text("Working Tree Changes").fontWeight(.semibold)
@@ -453,33 +482,34 @@ struct Project: View {
         }
       }
   }
-  func selectWork() {
+  func selectWork(base: String? = nil) {
     hoverTask?.cancel()
-    comparisonBase = nil
+    comparisonBase = base
     if selected == workingTree { showRevision() } else { selected = workingTree }
   }
-  func fileDiff(_ entry: String) {
-    guard let id = selected else { return }
+  func fileDiff(_ entry: String, inline: Bool = false) -> SplitDiff? {
+    guard let id = selected else { return nil }
     let base =
       id == workingTree
       ? (comparisonBase ?? "HEAD") : revisions.first(where: { $0.id == id })?.parents.first
     let path = String(entry.dropFirst(2))
-    openDiff(SplitDiff(repo: git, path: path, base: base, revision: id))
+    return SplitDiff(repo: git, path: path, base: base, revision: id, inline: inline)
   }
   func showRevision() {
+    selectedFile = nil
+    files = []
     guard page == 0, let id = selected else { return }
     let token = UUID()
     detailID = token
     detail = "Загрузка…"
-    files = []
     let repo = git
     let base = comparisonBase
     Task {
       do {
         let result = try await Task.detached { try repo.details(id, base: base) }.value
         if token == detailID {
-          files = result.0
-          detail = result.1
+          files = result.files
+          detail = result.files.isEmpty ? "Нет изменений\n\n" + result.summary : result.summary
           if id == workingTree && base == nil { work = files }
         }
       } catch { if token == detailID { detail = error.localizedDescription } }

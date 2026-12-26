@@ -30,15 +30,50 @@ extension Tests {
     try check(
       first.first?.subject == "Commit 251" && second.first?.subject == "Commit 1", "history order")
     try check(GraphRow.layout(first + second).allSatisfy { $0.column == 0 }, "linear graph")
+    let empty = try g.details(first[0].id)
+    try check(empty.files.isEmpty && empty.summary.contains("Commit 251"), "empty commit")
     let base = try g.save("notes", "a\nb\nc\nd\ne\n")
-    try g.save("notes", "x\nb\nc\nd\ny\n")
+    let update = try g.save("notes", "x\nb\nc\nd\ny\n")
     try g.write("new", "Пример\n")
     let comparison = try g.compare("notes", from: base.id, to: workingTree)
     try check(
       comparison.lines.map(\.changed) == [true, false, false, false, true], "separate hunks")
+    let info = try g.details(update.id)
     try check(
-      try Set(g.details(workingTree, base: base.id).0) == ["M notes", "? new"], "custom base")
+      info.files == ["M notes"] && info.summary.contains(update.subject)
+        && !info.summary.contains("diff --git"), "no combined patch in Show Log")
+    let preview = try g.compare("notes", from: base.id, to: update.id, unified: true)
+    try check(
+      preview.hunks.map(\.rows) == [0..<2, 5..<7] && preview.lines[0].new == nil
+        && preview.lines[1].old == nil && preview.lines[2].old == 1 && preview.lines[2].new == 1,
+      "unified preview shows removals before additions")
+    try check(
+      preview.mapRow(at: 0.5, tolerance: 0, changesOnly: false) == 3
+        && preview.mapRow(at: 0.6, tolerance: 0, changesOnly: true) == 5
+        && preview.mapRow(at: 0.6, tolerance: 0.15, changesOnly: false) == 5
+        && preview.mapRow(at: 1, tolerance: 0, changesOnly: false) == 6, "file map navigation")
+    let untracked = try g.compare("new", from: "HEAD", to: workingTree, unified: true)
+    try check(
+      untracked.right == ["Пример"] && untracked.hunks.first?.added == 1
+        && untracked.hunks.first?.removed == 0, "untracked preview")
+    let work = try g.details(workingTree, base: base.id)
+    try check(work.summary.isEmpty && Set(work.files) == ["M notes", "? new"], "custom base")
     try check(try g.details(workingTree).0 == ["? new"], "default base")
+    try g.write("folder/[a]*.txt", "selected\n")
+    try g.write("folder/abc.txt", "other\n")
+    _ = try g.run(["add", "--", "folder"])
+    try g.perform(["commit", "-m", "Two files"])
+    let multiple = try g.details("HEAD")
+    try check(
+      Set(multiple.files) == ["A folder/[a]*.txt", "A folder/abc.txt"]
+        && !multiple.summary.contains("other"), "two files without patch content")
+    let selected = try g.compare("folder/[a]*.txt", from: update.id, to: "HEAD", unified: true)
+    try check(selected.left.isEmpty && selected.right == ["selected"], "single literal path")
+    try FileManager.default.removeItem(at: g.root.appendingPathComponent("folder/abc.txt"))
+    let deleted = try g.compare("folder/abc.txt", from: "HEAD", to: workingTree, unified: true)
+    try check(
+      deleted.right.isEmpty && deleted.hunks.first?.removed == 1
+        && deleted.hunks.first?.added == 0, "deleted preview")
     let link = g.root.appendingPathComponent("link")
     try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "notes")
     try check(

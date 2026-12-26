@@ -22,7 +22,9 @@ struct Dialog: View {
   @State private var setDate = false
   @State private var createBranch = false
   @State private var remotes = [String]()
+  @State private var autoSelectedRemote = false
   @State private var localBranches = [String]()
+  @State private var localTags = [String]()
   @State private var refs = [String]()
   @State private var busy = true
   @State private var error = ""
@@ -174,7 +176,9 @@ struct Dialog: View {
         VStack(alignment: .leading, spacing: 12) {
           Picker("Сервер", selection: $options.remote) {
             if op == .fetch { Text("Все").tag("*") }
-            if op == .pull || (op == .push && revision == nil) {
+            if op == .push && options.tags {
+              if options.remote.isEmpty { Text("Выберите сервер").tag("") }
+            } else if op == .pull || (op == .push && revision == nil) {
               Text("По настройкам Git").tag("")
             }
             ForEach(remotes, id: \.self) { Text($0).tag($0) }
@@ -184,7 +188,7 @@ struct Dialog: View {
           if op == .pull && options.remote.isEmpty && !upstreamName.isEmpty {
             Text("Отслеживаемая ветка: " + upstreamName).foregroundStyle(.secondary)
           }
-          if !options.remote.isEmpty && options.remote != "*" {
+          if !options.remote.isEmpty && options.remote != "*" && !options.tagsOnly {
             HStack {
               TextField("Удалённая ветка", text: $options.ref)
               Menu("Выбрать ветку") {
@@ -197,7 +201,9 @@ struct Dialog: View {
           }
         }.padding(8)
       }
-      if op != .push {
+      if op == .push {
+        pushOptions
+      } else {
         GroupBox("Параметры") {
           VStack(alignment: .leading, spacing: 10) {
             if op == .pull {
@@ -255,6 +261,12 @@ struct Dialog: View {
       }
     case .branch, .tag:
       TextField(op == .tag ? "Имя тега" : "Название новой ветки", text: $options.name)
+      if op == .tag {
+        Text(
+          "Тег создаётся локально. Чтобы отправить его на сервер, откройте Push и включите «Отправить теги»."
+        )
+        .font(.callout).foregroundStyle(.secondary)
+      }
       if op == .branch { Toggle("Переключиться после создания", isOn: $options.switchAfter) }
     case .reset:
       Picker("Режим", selection: $options.reset) {
@@ -283,6 +295,42 @@ struct Dialog: View {
     default: EmptyView()
     }
   }
+  var pushOptions: some View {
+    GroupBox("Параметры") {
+      VStack(alignment: .leading, spacing: 10) {
+        Toggle("Отправить теги", isOn: $options.tags)
+          .disabled(localTags.isEmpty)
+          .onChange(of: options.tags) {
+            if options.tags {
+              autoSelectedRemote = options.remote.isEmpty && remotes.count == 1
+              if autoSelectedRemote { options.remote = remotes[0] }
+            } else if autoSelectedRemote {
+              options.remote = ""
+            }
+            options.tagsOnly = options.tags && revision == nil && branch == "HEAD"
+          }
+        if localTags.isEmpty && !busy {
+          Text("В этом репозитории нет локальных тегов.").foregroundStyle(.secondary)
+        } else if options.tags {
+          Picker("Тег", selection: $options.pushTag) {
+            if localTags.count > 1 {
+              Text("Выберите тег").tag("")
+              Text("Все локальные теги (\(localTags.count))").tag("*")
+              Divider()
+            }
+            ForEach(localTags, id: \.self) { tag in Text(tag).tag(tag) }
+          }
+          if revision == nil {
+            Toggle("Только теги, без ветки", isOn: $options.tagsOnly)
+          }
+          if options.pushTag == "*" {
+            Text("Будут отправлены все теги репозитория, включая теги с других веток.")
+              .font(.callout).foregroundStyle(.secondary)
+          }
+        }
+      }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+    }
+  }
   func load() {
     busy = true
     error = ""
@@ -300,13 +348,18 @@ struct Dialog: View {
             .split(separator: "\n").map(String.init)
           let locals = try repo.run(["for-each-ref", "--format=%(refname:strip=2)", "refs/heads"])
             .split(separator: "\n").map(String.init)
+          let tags =
+            operation == .push
+            ? try repo.run([
+              "for-each-ref", "--sort=-creatordate", "--format=%(refname:strip=2)", "refs/tags",
+            ]).split(separator: "\n").map(String.init) : []
           let upstream =
             operation == .pull
             ? try repo.run([
               "for-each-ref", "--format=%(upstream:short)", "refs/heads/" + repo.branchName,
             ])
             .trimmingCharacters(in: .newlines) : ""
-          return (position, files, msg, remotes, refs, repo.branchName, locals, upstream)
+          return (position, files, msg, remotes, refs, repo.branchName, locals, upstream, tags)
         }.value
         let initial = position.isEmpty
         position = data.0
@@ -315,6 +368,7 @@ struct Dialog: View {
         remotes = data.3
         refs = data.4.filter { !$0.hasSuffix("/HEAD") }
         localBranches = data.6
+        localTags = data.8
         branch = data.5
         if initial {
           plan.paths = Set(files.filter { $0.code.first != " " && $0.code != "??" }.map(\.id))
@@ -322,6 +376,7 @@ struct Dialog: View {
             remotes.contains("origin") ? "origin" : remotes.first ?? (op == .fetch ? "*" : "")
           if op == .pull || (op == .push && revision == nil) { options.remote = "" }
           if op == .push && branch != "HEAD" { options.ref = branch }
+          if localTags.count == 1 { options.pushTag = localTags[0] }
           if op == .pull { upstreamName = data.7 }
         } else {
           plan.paths.formIntersection(files.map(\.id))
@@ -357,6 +412,11 @@ struct Dialog: View {
         preview = "Удалить из ветки " + branch + " коммит " + (revision?.id ?? "") + "?"
       } else {
         preview = "git " + (try options.command(op, revision)).joined(separator: " ")
+        if op == .push && options.tags {
+          let tags = options.pushTag == "*" ? "все локальные теги" : "тег «\(options.pushTag)»"
+          let scope = options.tagsOnly ? "без изменения веток" : "вместе с веткой «\(options.ref)»"
+          preview = "Отправить \(tags) на \(options.remote) \(scope)?\n\n" + preview
+        }
         if options.reset == "--hard" { preview += "\nНесохранённые изменения могут быть потеряны." }
       }
       confirm = true
@@ -376,7 +436,7 @@ struct Dialog: View {
           guard repo.position == expected else {
             throw Failure("HEAD изменился. Откройте окно заново.")
           }
-          if [.fetch, .push, .pull].contains(operation), !params.ref.isEmpty,
+          if [.fetch, .push, .pull].contains(operation), !params.tagsOnly, !params.ref.isEmpty,
             !params.remote.isEmpty, params.remote != "*"
           {
             _ = try repo.run(["check-ref-format", "refs/heads/" + params.ref])
