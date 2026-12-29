@@ -86,13 +86,65 @@ enum Shared {
     }
     return try? JSONDecoder().decode(type, from: data)
   }
-  static func write<T: Encodable>(_ value: T, _ name: String) throws {
+  static func ensureDirectory() throws {
     try FileManager.default.createDirectory(
       at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+  }
+  static func write<T: Encodable>(_ value: T, _ name: String) throws {
+    try ensureDirectory()
     try JSONEncoder().encode(value).write(
       to: directory.appendingPathComponent(name), options: .atomic)
   }
 }
+
+enum MonitorLauncher {
+  static func hasHeartbeat(at now: Date = Date()) -> Bool {
+    guard let last = Shared.read("running", as: Date.self) else { return false }
+    return (0..<15).contains(now.timeIntervalSince(last))
+  }
+
+  static func configuration() -> NSWorkspace.OpenConfiguration {
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = false
+    config.promptsUserIfNeeded = false
+    config.addsToRecentItems = false
+    return config
+  }
+
+  // Finder can run multiple extension processes alongside the main app. Hold the
+  // lock until Launch Services replies, and share the retry delay across them.
+  static func claimLaunch(at now: Date, isRunning: () -> Bool) -> FileHandle? {
+    guard !hasHeartbeat(at: now) else { return nil }
+    try? Shared.ensureDirectory()
+    let path = Shared.directory.appendingPathComponent("launch.lock").path
+    let fd = open(path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else { return nil }
+    let lock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    if let last = Shared.read("lastLaunch", as: Date.self),
+      (0..<30).contains(now.timeIntervalSince(last))
+    {
+      return nil
+    }
+    guard !isRunning() else { return nil }
+    try? Shared.write(now, "lastLaunch")
+    return lock
+  }
+
+  private static func isRunning() -> Bool {
+    let id = "app.lehandgit.LehandGit.status"
+    return !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty
+  }
+
+  static func ensureRunning(in contents: URL) {
+    guard let lock = claimLaunch(at: Date(), isRunning: isRunning) else { return }
+    let helper = contents.appendingPathComponent("Helpers/LehandGitStatus.app")
+    NSWorkspace.shared.openApplication(at: helper, configuration: configuration()) { _, error in
+      try? lock.close()
+      if let error { NSLog("LehandGit Status: %@", error.localizedDescription) }
+    }
+  }
+}
+
 struct Preferences: Codable {
   var pinned = Set([Action.clone, .create, .log, .commit].map(\.id))
   var badges = true
@@ -110,12 +162,36 @@ struct Snapshot: Codable {
   static func name(_ root: String) -> String {
     String(root.utf8.reduce(UInt64(5381)) { ($0 &* 33) &+ UInt64($1) }, radix: 16) + ".json"
   }
+
+  static func summaryName(_ root: String) -> String { "summary-" + name(root) }
+
+  static func read(_ root: String, summaryOnly: Bool = false) -> Snapshot? {
+    let file = summaryOnly ? summaryName(root) : name(root)
+    guard let data = Shared.read(file, as: Snapshot.self), data.root == root,
+      Date().timeIntervalSince(data.date) < 30
+    else { return nil }
+    return data
+  }
+
+  func badge(for path: String) -> String? {
+    if path == root { return states[""] }
+    guard path.hasPrefix(root + "/") else { return nil }
+    var key = String(path.dropFirst(root.count + 1))
+    if let state = states[key] { return state }
+    // Git may report just the ignored directory, omitting all its children.
+    while key.contains("/") {
+      key = (key as NSString).deletingLastPathComponent
+      if states[key] == "Ignored" { return "Ignored" }
+    }
+    return nil
+  }
 }
 
-// No Git commands are accepted from the extension. The app only checks for .git markers.
+// Only paths and visible directory names cross the boundary, never Git commands.
 struct FolderQuery: Codable {
   let path: String
   let date: Date
+  var children: Set<String>?
   static func key(_ path: String) -> String { "query-" + Snapshot.name(path) }
   static func response(_ path: String) -> String { "folder-" + Snapshot.name(path) }
 }
@@ -123,6 +199,7 @@ struct FolderInfo: Codable {
   let path: String
   let root: String?
   let date: Date
+  var repositories: Set<String>?
 }
 
 enum BadgeArt {

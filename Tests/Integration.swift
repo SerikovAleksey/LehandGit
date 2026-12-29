@@ -222,7 +222,10 @@ extension Tests {
     let plan = CommitPlan(message: "test", paths: ["new"])
     try rejects("stale commit") { try plan.execute(g, expected: before) }
     try rejects("merge conflict") { try g.op(.merge, Options(target: "refs/heads/conflict")) }
-    try check(try g.snapshot().states["readme"] == "Conflict", "conflict badge")
+    let conflict = try g.snapshot()
+    try check(
+      try conflict.states["readme"] == "Conflict" && conflict.badge(for: g.root.path) == "Conflict"
+        && g.snapshot(summaryOnly: true).badge(for: g.root.path) == "Conflict", "conflict badge")
     try rejects("unresolved commit") { try plan.execute(g, expected: g.position) }
     _ = try g.run(["merge", "--abort"])
     try check(try g.command("show", "HEAD:readme") == "two", "merge abort")

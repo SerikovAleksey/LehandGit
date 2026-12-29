@@ -3,8 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 source Tools/environment.sh
 
-version=1.0.0
-build=1
+version=1.1.0
+build=2
 id=app.lehandgit.LehandGit
 app=.build/LehandGit.app
 ext="$app/Contents/PlugIns/LehandGitFinder.appex"
@@ -60,7 +60,6 @@ PLIST
   plutil -lint "$bundle/Contents/Info.plist"
 }
 bundle_info "$helper" "LehandGit Status" LehandGitStatus .status APPL <<'PLIST'
-<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>lehandgit-status</string></array></dict></array>
 <key>LSBackgroundOnly</key><true/>
 PLIST
 bundle_info "$app" LehandGit LehandGit "" APPL <<'PLIST'

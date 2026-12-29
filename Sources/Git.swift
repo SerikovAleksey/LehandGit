@@ -18,10 +18,20 @@ struct Git {
     try? run(["rev-parse", "--verify", "HEAD"]).trimmingCharacters(in: .newlines)
   }
 
+  // Trust and Git must use the same working directory. A link to a file is
+  // itself a Git entry, whereas a link to a folder leads into that folder.
+  static func directory(for url: URL) -> URL {
+    var directory: ObjCBool = false
+    if FileManager.default.fileExists(atPath: url.path, isDirectory: &directory),
+      directory.boolValue
+    {
+      return URL(fileURLWithPath: url.path, isDirectory: true)
+    }
+    return url.deletingLastPathComponent()
+  }
+
   static func locate(_ url: URL) throws -> Git {
-    let directory =
-      (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-      ? url : url.deletingLastPathComponent()
+    let directory = directory(for: url)
     var path = try Git(root: directory).run(["rev-parse", "--show-toplevel"])
     if path.last == "\n" { path.removeLast() }
     return Git(root: URL(fileURLWithPath: path, isDirectory: true))
@@ -135,36 +145,96 @@ struct Git {
 struct Trust {
   let path: String
   let identity: String
+  private let legacyIdentity: String
   static let key = "trustedFolders.v1"
+  private static let rootsKey = "trustedFolderTrees.v1"
+
+  // An exact grant identifies the repository's .git entry. A recursive grant
+  // identifies the chosen directory itself, even before any projects exist.
+  private static func identify(_ folder: URL, repository: Bool) -> Trust? {
+    let item = repository ? folder.appendingPathComponent(".git") : folder
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: item.path),
+      let device = attrs[.systemNumber], let inode = attrs[.systemFileNumber]
+    else { return nil }
+    // macOS may assign a different device number after a reboot or remount.
+    let volume = try? item.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+    let legacy = "\(device)-\(inode)-\(repository)"
+    return Trust(
+      path: folder.path, identity: volume.map { "\($0)-\(inode)-\(repository)" } ?? legacy,
+      legacyIdentity: legacy)
+  }
+
   static func scope(_ target: URL, setup: Bool) -> Trust? {
-    let url = target.resolvingSymlinksInPath().standardizedFileURL
-    var folder =
-      (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-      ? URL(fileURLWithPath: url.path, isDirectory: true) : url.deletingLastPathComponent()
+    var folder = Git.directory(for: target).resolvingSymlinksInPath().standardizedFileURL
     while folder.path != "/" {
       let marker = folder.appendingPathComponent(".git")
       let repo = FileManager.default.fileExists(atPath: marker.path)
-      if setup || repo {
-        guard
-          let attrs = try? FileManager.default.attributesOfItem(
-            atPath: repo ? marker.path : folder.path),
-          let device = attrs[.systemNumber], let inode = attrs[.systemFileNumber]
-        else { return nil }
-        return Trust(path: folder.path, identity: "\(device)-\(inode)-\(repo)")
-      }
+      if setup || repo { return identify(folder, repository: repo) }
       folder.deleteLastPathComponent()
     }
     return nil
   }
+
+  private static func saved(_ key: String) -> [String: String] {
+    UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+  }
+
+  static var roots: [String] { saved(rootsKey).keys.sorted() }
+  static var projects: [String] { saved(key).keys.sorted() }
+
   static func contains(_ scope: Trust) -> Bool {
-    UserDefaults.standard.dictionary(forKey: key)?[scope.path] as? String == scope.identity
+    if let value = saved(key)[scope.path] {
+      if value == scope.identity { return true }
+      if value == scope.legacyIdentity {
+        remember(scope)
+        return true
+      }
+    }
+
+    let trees = saved(rootsKey)
+    guard !trees.isEmpty else { return false }
+    var folder = URL(fileURLWithPath: scope.path, isDirectory: true)
+    while true {
+      if let value = trees[folder.path], identify(folder, repository: false)?.identity == value {
+        return true
+      }
+      if folder.path == "/" { return false }
+      folder.deleteLastPathComponent()
+    }
   }
+
   static func remember(_ scope: Trust) {
-    var saved = UserDefaults.standard.dictionary(forKey: key) ?? [:]
-    saved[scope.path] = scope.identity
-    UserDefaults.standard.set(saved, forKey: key)
+    var projects = saved(key)
+    projects[scope.path] = scope.identity
+    UserDefaults.standard.set(projects, forKey: key)
   }
-  static func reset() { UserDefaults.standard.removeObject(forKey: key) }
+
+  static func rememberRoot(_ url: URL, covering scope: Trust? = nil) throws {
+    let folder = url.resolvingSymlinksInPath().standardizedFileURL
+    guard url.isFileURL,
+      (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+      let root = identify(folder, repository: false)
+    else { throw Failure("Не удалось определить выбранную папку.") }
+    if let scope, root.path != "/", scope.path != root.path, !scope.path.hasPrefix(root.path + "/")
+    {
+      throw Failure("Выберите папку проекта или одну из её родительских папок.")
+    }
+    var trees = saved(rootsKey)
+    trees[root.path] = root.identity
+    UserDefaults.standard.set(trees, forKey: rootsKey)
+  }
+
+  static func forget(_ path: String, recursive: Bool) {
+    let name = recursive ? rootsKey : key
+    var entries = saved(name)
+    entries.removeValue(forKey: path)
+    UserDefaults.standard.set(entries, forKey: name)
+  }
+
+  static func reset() {
+    UserDefaults.standard.removeObject(forKey: key)
+    UserDefaults.standard.removeObject(forKey: rootsKey)
+  }
 }
 
 extension Git {

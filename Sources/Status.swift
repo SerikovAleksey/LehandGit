@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 extension Git {
-  func snapshot() throws -> Snapshot {
+  func snapshot(summaryOnly: Bool = false) throws -> Snapshot {
     // Finder must not invoke repository-defined programs when a directory becomes visible.
     var flags = [
       "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c",
@@ -15,14 +15,15 @@ extension Git {
     {
       flags += ["-c", String(key) + (key.hasSuffix(".required") ? "=false" : "=")]
     }
-    let tracked = try run(flags + ["ls-files", "-z", "--cached"])
-    var states = [String: String]()
+    // The empty relative path is the repository itself, including an empty working tree.
+    var states = ["": "Normal"]
     let priorities = [
-      "Normal": 0, "Unversioned": 1, "Added": 2, "Deleted": 3, "Modified": 4, "Conflict": 5,
+      "Ignored": -1, "Normal": 0, "Unversioned": 1, "Added": 2, "Deleted": 3, "Modified": 4,
+      "Conflict": 5,
     ]
     func record(_ file: String, _ value: String) {
       var name = file as NSString
-      while name.length > 0 {
+      while true {
         let key = name as String
         // Later untracked entries must not hide a tracked modification in the same folder.
         if let current = states[key],
@@ -31,19 +32,22 @@ extension Git {
           break
         }
         states[key] = value
+        if name.length == 0 { break }
         name = name.deletingLastPathComponent as NSString
       }
     }
-    for file in tracked.split(separator: "\0") { record(String(file), "Normal") }
-    let changes = try run(
-      flags + [
-        "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all",
-        "--no-renames", "--ignore-submodules=all",
-      ])
+    // A project visible from its parent only needs its highest-priority change.
+    var status = ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all"]
+    if summaryOnly {
+      status.append("--untracked-files=normal")
+    } else {
+      let tracked = try run(flags + ["ls-files", "-z", "--cached"])
+      for file in tracked.split(separator: "\0") { record(String(file), "Normal") }
+      status += ["--ignored=matching", "--untracked-files=all"]
+    }
+    let changes = try run(flags + status)
     for entry in changes.split(separator: "\0") {
       let code = String(entry.prefix(2))
-      var file = String(entry.dropFirst(3))
-      if file.hasSuffix("/") { file.removeLast() }
       let value: String
       if code.contains("U") || ["AA", "DD"].contains(code) {
         value = "Conflict"
@@ -58,11 +62,9 @@ extension Git {
       } else {
         value = "Modified"
       }
-      if value == "Ignored" {
-        states[file] = value
-      } else {
-        record(file, value)
-      }
+      var file = summaryOnly ? "" : String(entry.dropFirst(3))
+      if file.hasSuffix("/") { file.removeLast() }
+      record(file, value)
     }
     return Snapshot(root: root.path, states: states, date: Date())
   }
@@ -70,18 +72,44 @@ extension Git {
 actor StatusCache {
   static let shared = StatusCache()
   var updated = [String: Date]()
-  func publish(_ git: Git) {
+  func publish(_ git: Git, summaryOnly: Bool = false) {
     let path = git.root.path
-    guard Preferences.saved.badges, Date().timeIntervalSince(updated[path] ?? .distantPast) > 2
+    let summary = Snapshot.summaryName(path)
+    let key = summaryOnly ? summary : Snapshot.name(path)
+    guard Preferences.saved.badges, Date().timeIntervalSince(updated[key] ?? .distantPast) > 2
     else { return }
-    updated[path] = Date()
-    do { try Shared.write(git.snapshot(), Snapshot.name(path)) } catch {
+    updated[key] = Date()
+    do {
+      let data = try git.snapshot(summaryOnly: summaryOnly)
+      if !summaryOnly { try Shared.write(data, key) }
+      // Keep the summary separate so a parent window never replaces the file list.
+      guard let state = data.badge(for: path) else { return }
+      let badge = Snapshot(root: path, states: ["": state], date: data.date)
+      try Shared.write(badge, summary)
+      updated[summary] = data.date
+    } catch {
       NSLog("LehandGit status: %@", error.localizedDescription)
     }
   }
 }
 
 enum FolderMonitor {
+  static func visibleRepositories(_ query: FolderQuery) -> Set<String> {
+    let parent = URL(fileURLWithPath: query.path, isDirectory: true)
+    var roots = Set<String>()
+    for name in query.children ?? [] {
+      guard !name.isEmpty, name != ".", name != "..", name != ".git",
+        !name.contains("/"), !name.contains("\0")
+      else { continue }
+      let child = parent.appendingPathComponent(name, isDirectory: true)
+      guard FileManager.default.fileExists(atPath: child.appendingPathComponent(".git").path),
+        (try? child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false
+      else { continue }
+      roots.insert(child.path)
+    }
+    return roots
+  }
+
   static func service() async {
     let manager = FileManager.default
     var expiry = Date()
@@ -118,12 +146,20 @@ enum FolderMonitor {
           }
           cursor = cursor.deletingLastPathComponent as NSString
         }
-        if let root, Preferences.saved.badges {
-          let repo = Git(root: URL(fileURLWithPath: root, isDirectory: true))
-          Task { await StatusCache.shared.publish(repo) }
+        var info = FolderInfo(path: query.path, root: root, date: Date())
+        if Preferences.saved.badges {
+          if let root {
+            let repo = Git(root: URL(fileURLWithPath: root, isDirectory: true))
+            Task { await StatusCache.shared.publish(repo) }
+          }
+          let repositories = visibleRepositories(query)
+          info.repositories = repositories
+          for path in repositories {
+            let repo = Git(root: URL(fileURLWithPath: path, isDirectory: true))
+            Task { await StatusCache.shared.publish(repo, summaryOnly: true) }
+          }
         }
-        try? Shared.write(
-          FolderInfo(path: query.path, root: root, date: Date()), FolderQuery.response(query.path))
+        try? Shared.write(info, FolderQuery.response(query.path))
       }
       if Date() > expiry {
         for name in files

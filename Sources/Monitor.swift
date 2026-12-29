@@ -1,11 +1,14 @@
-import Foundation
+import AppKit
 
 @main
 struct Monitor {
-  static func main() async {
-    try? FileManager.default.createDirectory(
-      at: Shared.directory, withIntermediateDirectories: true,
-      attributes: [.posixPermissions: 0o700])
-    await FolderMonitor.service()
+  @MainActor static func main() {
+    // Launch Services needs AppKit to finish launching and process reopen events.
+    let app = NSApplication.shared
+    Task {
+      await FolderMonitor.service()
+      app.terminate(nil)
+    }
+    app.run()
   }
 }

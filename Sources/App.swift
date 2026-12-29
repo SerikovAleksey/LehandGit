@@ -24,46 +24,51 @@ class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   static weak var current: Delegate?
   var windows: [NSWindow] = []
   func windowWillClose(_ notification: Notification) {
+    if welcomeWindow === notification.object as? NSWindow { welcomeWindow = nil }
     windows.removeAll { $0 === notification.object as? NSWindow }
   }
-  var opened = false
+  private weak var welcomeWindow: NSWindow?
+  private var receivedOpenRequest = false
   func applicationDidFinishLaunching(_ notification: Notification) {
     Delegate.current = self
-    try? FileManager.default.createDirectory(
-      at: Shared.directory, withIntermediateDirectories: true,
-      attributes: [.posixPermissions: 0o700])
+    try? Shared.ensureDirectory()
 
     startMonitor()
     Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
       Task { @MainActor in self?.startMonitor() }
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-      if !self.opened { self.welcome() }
+    // AppKit identifies a normal launch separately from a URL or document open.
+    if notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool == true,
+      !receivedOpenRequest
+    {
+      welcome()
     }
   }
   func startMonitor() {
-    guard FIFinderSyncController.isExtensionEnabled,
-      Date().timeIntervalSince(Shared.read("running", as: Date.self) ?? .distantPast) > 14
-    else { return }
-    let helper = Bundle.main.bundleURL.appendingPathComponent(
-      "Contents/Helpers/LehandGitStatus.app")
-    let config = NSWorkspace.OpenConfiguration()
-    config.activates = false
-    NSWorkspace.shared.openApplication(at: helper, configuration: config)
+    guard FIFinderSyncController.isExtensionEnabled else { return }
+    MonitorLauncher.ensureRunning(in: Bundle.main.bundleURL.appendingPathComponent("Contents"))
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
-    if !flag { welcome() }
-    return true
+    guard !flag else { return true }
+    if NSAppleEventManager.shared().currentAppleEvent?.eventID == kAEReopenApplication {
+      welcome()
+    }
+    return false
   }
   func welcome() {
-    window(
+    if let welcomeWindow {
+      welcomeWindow.makeKeyAndOrderFront(nil)
+      return
+    }
+    welcomeWindow = window(
       "LehandGit",
       Welcome(
         open: choose, clone: { self.chooseFolder(.clone) },
         create: { self.chooseFolder(.create) }, settings: settings))
   }
-  func window<V: View>(_ title: String, _ view: V) {
+  @discardableResult
+  func window<V: View>(_ title: String, _ view: V) -> NSWindow {
     let w = NSWindow(contentViewController: NSHostingController(rootView: view))
     w.isReleasedWhenClosed = false
     windows.append(w)
@@ -76,6 +81,7 @@ class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     w.center()
     w.makeKeyAndOrderFront(nil)
     NSApp.activate()
+    return w
   }
   func choose() {
     let panel = NSOpenPanel()
@@ -85,39 +91,60 @@ class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
   func application(_ application: NSApplication, open urls: [URL]) {
     guard let url = urls.first else { return }
+    receivedOpenRequest = true
     if url.isFileURL {
+      welcomeWindow?.close()
       launch(url, 0)
       return
     }
     guard let request = FinderRequest(url) else { return }
-    let path = request.path
-    let page = request.action.id
-    opened = true
-    if page == Action.settings.id {
+    welcomeWindow?.close()
+    if request.action == .settings {
       settings()
       return
     }
-    let target = URL(fileURLWithPath: path)
-    let scope = Trust.scope(target, setup: page == Action.clone.id || page == Action.create.id)
-    if let scope, Trust.contains(scope) {
-      launch(target, page)
-      return
-    }
+    let target = URL(fileURLWithPath: request.path)
+    let setup = request.action == .clone || request.action == .create
+    let scope = Trust.scope(target, setup: setup)
+    guard scope.map(Trust.contains) == true || confirmOpen(target, scope: scope, setup: setup)
+    else { return }
+    launch(target, request.action.id, fromFinder: true)
+  }
+  private func confirmOpen(_ target: URL, scope: Trust?, setup: Bool) -> Bool {
     let alert = NSAlert()
     alert.messageText = "Открыть проект в LehandGit?"
-    alert.informativeText = (scope?.path ?? path) + "\nОткрывайте только доверенные репозитории."
+    alert.informativeText =
+      (scope?.path ?? target.path) + "\nОткрывайте только доверенные репозитории."
     alert.showsSuppressionButton = scope != nil
-    alert.suppressionButton?.title = "Доверять и больше не показывать для этой папки"
+    alert.suppressionButton?.title =
+      setup
+      ? "Доверять этой папке и всем подпапкам" : "Всегда доверять этому репозиторию"
     alert.addButton(withTitle: "Открыть")
-    alert.addButton(withTitle: "Отмена")
+    alert.addButton(withTitle: "Отмена").keyEquivalent = "\u{1b}"
+    if scope != nil { alert.addButton(withTitle: "Доверять папке и подпапкам…") }
     NSApp.activate()
-    if alert.runModal() == .alertFirstButtonReturn {
-      if let scope, alert.suppressionButton?.state == .on { Trust.remember(scope) }
-      launch(target, page)
+    do {
+      switch alert.runModal() {
+      case .alertFirstButtonReturn:
+        if let scope, alert.suppressionButton?.state == .on {
+          if setup {
+            try Trust.rememberRoot(URL(fileURLWithPath: scope.path), covering: scope)
+          } else {
+            Trust.remember(scope)
+          }
+        }
+        return true
+      case .alertThirdButtonReturn:
+        guard let scope else { return false }
+        return try Trust.chooseRoot(covering: scope)
+      default: return false
+      }
+    } catch {
+      NSAlert(error: error).runModal()
+      return false
     }
   }
-  func launch(_ url: URL, _ page: Int) {
-    opened = true
+  func launch(_ url: URL, _ page: Int, fromFinder: Bool = false) {
     guard let action = Action(rawValue: page) else { return }
     if action == .settings {
       settings()
@@ -131,7 +158,7 @@ class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
           return
         }
         if action != .log && action != .sync {
-          try await execute(action, at: url)
+          try await execute(action, at: url, openAfterSetup: !fromFinder)
           return
         }
         let git = try await Task.detached { try Git.locate(url) }.value
@@ -142,7 +169,10 @@ class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
           ) { [weak self] view in
             self?.window(view.path + " — Diff", view)
           })
-      } catch { NSAlert(error: error).runModal() }
+      } catch {
+        NSApp.activate()
+        NSAlert(error: error).runModal()
+      }
     }
   }
 }

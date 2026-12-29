@@ -5,6 +5,12 @@ struct MenuSettings: View {
   @State private var prefs = Preferences.saved
   @State private var error = ""
   var body: some View {
+    TabView {
+      finder.tabItem { Label("Finder", systemImage: "menucard") }
+      TrustedFolders().tabItem { Label("Доверенные папки", systemImage: "checkmark.shield") }
+    }.padding(12).frame(width: 550, height: 650)
+  }
+  private var finder: some View {
     VStack(alignment: .leading, spacing: 12) {
       Text("Контекстное меню Finder").font(.title2.bold())
       Text(
@@ -66,10 +72,6 @@ struct MenuSettings: View {
       }.disabled(!prefs.badges)
       Text("Положение значков зависит от режима просмотра Finder.").font(.caption).foregroundStyle(
         .secondary)
-      Button("Сбросить доверие ко всем папкам") {
-        Trust.reset()
-        error = "Список доверенных папок очищен"
-      }
       HStack {
         Button("Расширения Finder…") { FIFinderSyncController.showExtensionManagementInterface() }
         Spacer()
@@ -79,7 +81,7 @@ struct MenuSettings: View {
         }
       }
       if !error.isEmpty { Text(error).foregroundStyle(.red) }
-    }.padding(20).frame(width: 515, height: 650)
+    }.padding(20)
   }
   func save() {
     do {
@@ -89,9 +91,87 @@ struct MenuSettings: View {
   }
 }
 
+extension Trust {
+  @MainActor @discardableResult
+  static func chooseRoot(covering scope: Trust? = nil) throws -> Bool {
+    let panel = NSOpenPanel()
+    panel.title = "Доверенная папка"
+    panel.prompt = "Доверять"
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.canCreateDirectories = false
+    let detail =
+      "LehandGit будет доверять всем проектам в этой папке и её подпапках, включая новые."
+    if let scope {
+      panel.directoryURL = URL(fileURLWithPath: scope.path, isDirectory: true)
+      panel.message = "Выберите эту папку или одну из родительских. " + detail
+    } else {
+      panel.message = detail
+    }
+    guard panel.runModal() == .OK, let url = panel.url else { return false }
+    try rememberRoot(url, covering: scope)
+    return true
+  }
+}
+
+private struct TrustedFolders: View {
+  @State private var roots = Trust.roots
+  @State private var projects = Trust.projects
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text("Доверенные папки").font(.title2.bold())
+      Text(
+        "Добавьте общую папку проектов. LehandGit будет открывать все репозитории в ней и её подпапках без запроса доверия."
+      )
+      .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      List {
+        Section("Папки со всеми подпапками") {
+          if roots.isEmpty { Text("Нет выбранных папок").foregroundStyle(.secondary) }
+          entries(roots, recursive: true)
+        }
+        if !projects.isEmpty {
+          Section("Отдельные проекты и папки") { entries(projects, recursive: false) }
+        }
+      }
+      HStack {
+        Button {
+          do { try Trust.chooseRoot() } catch { NSAlert(error: error).runModal() }
+        } label: {
+          Label("Добавить папку…", systemImage: "plus")
+        }
+        Spacer()
+        Button("Сбросить всё", role: .destructive) { Trust.reset() }
+          .disabled(roots.isEmpty && projects.isEmpty)
+      }
+      Text("Это разрешение действует и для новых проектов. Подтверждения команд Git сохранятся.")
+        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(20)
+    .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+      roots = Trust.roots
+      projects = Trust.projects
+    }
+  }
+
+  private func entries(_ paths: [String], recursive: Bool) -> some View {
+    ForEach(paths, id: \.self) { path in
+      HStack {
+        Image(systemName: recursive ? "folder" : "arrow.triangle.branch")
+        Text(verbatim: path).lineLimit(1).truncationMode(.middle).help(path)
+        Spacer()
+        Button {
+          Trust.forget(path, recursive: recursive)
+        } label: {
+          Image(systemName: "minus.circle")
+        }.buttonStyle(.borderless).help("Убрать из списка").accessibilityLabel("Убрать \(path)")
+      }
+    }
+  }
+}
+
 extension Delegate {
   func settings() {
-    opened = true
     window("LehandGit — Settings", MenuSettings())
   }
   func chooseFolder(_ action: Action) {
@@ -101,8 +181,8 @@ extension Delegate {
     p.canCreateDirectories = true
     if p.runModal() == .OK, let url = p.url { launch(url, action.id) }
   }
-  func execute(_ action: Action, at url: URL) async throws {
-    let folder = url.hasDirectoryPath ? url : url.deletingLastPathComponent()
+  func execute(_ action: Action, at url: URL, openAfterSetup: Bool) async throws {
+    let folder = Git.directory(for: url)
     let setup = action == .clone || action == .create
     let repo: Git
     if setup {
@@ -153,7 +233,7 @@ extension Delegate {
     if Git.transferIndex(command) != nil {
       _ = try await runTransfer(repo, command)
       NotificationCenter.default.post(name: .repositoryChanged, object: root.path)
-      if setup { launch(target, 0) }
+      if setup && openAfterSetup { launch(target, 0) }
       return
     }
     let progress = NSPanel(

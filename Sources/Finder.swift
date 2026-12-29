@@ -3,11 +3,16 @@ import FinderSync
 @objc(FinderMenu)
 class FinderMenu: FIFinderSync {
   let controller = FIFinderSyncController.default()
+  private let contents = Bundle.main.bundleURL.deletingLastPathComponent()
+    .deletingLastPathComponent()
   var watched = Set<URL>()
   var displayed = [URL: String]()
   var snapshots = [String: Snapshot]()
+  var rootBadges = [String: String]()
   var badgeID = ""
+  var badgesEnabled = false
   func registerBadges(_ prefs: Preferences) {
+    badgesEnabled = prefs.badges
     guard badgeID != prefs.badgeID else { return }
     badgeID = prefs.badgeID
     for key in BadgeArt.keys {
@@ -18,25 +23,6 @@ class FinderMenu: FIFinderSync {
   }
   var timer: Timer?
   var menuURL: URL?
-  var nextLaunch = Date.distantPast
-  func ensureMonitor() {
-    guard Date() > nextLaunch,
-      Date().timeIntervalSince(Shared.read("running", as: Date.self) ?? .distantPast) > 14
-    else { return }
-    nextLaunch = Date().addingTimeInterval(12)
-    let helper = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-      .appendingPathComponent("Helpers/LehandGitStatus.app")
-    let config = NSWorkspace.OpenConfiguration()
-    config.activates = false
-    NSWorkspace.shared.openApplication(at: helper, configuration: config) { app, _ in
-      if app == nil, let url = URL(string: "lehandgit-status://start"),
-        NSWorkspace.shared.urlForApplication(toOpen: url)?.lastPathComponent
-          == "LehandGitStatus.app"
-      {
-        NSWorkspace.shared.open(url)
-      }
-    }
-  }
   override init() {
     super.init()
     controller.directoryURLs = [URL(fileURLWithPath: "/", isDirectory: true)]
@@ -45,14 +31,13 @@ class FinderMenu: FIFinderSync {
       self?.update()
     }
   }
-  func folder(_ path: String) -> FolderInfo? {
+  func folder(_ path: String, children: Set<String>? = nil) -> FolderInfo? {
     guard path != "/" else { return nil }
     let info = Shared.read(FolderQuery.response(path), as: FolderInfo.self)
     let age = Date().timeIntervalSince(info?.date ?? .distantPast)
-    if age > 2
-      && Date().timeIntervalSince(Shared.read("running", as: Date.self) ?? .distantPast) < 15
-    {
-      try? Shared.write(FolderQuery(path: path, date: Date()), FolderQuery.key(path))
+    if age > 2 && MonitorLauncher.hasHeartbeat() {
+      let query = FolderQuery(path: path, date: Date(), children: children)
+      try? Shared.write(query, FolderQuery.key(path))
     }
     return age < 30 && info?.path == path ? info : nil
   }
@@ -61,9 +46,7 @@ class FinderMenu: FIFinderSync {
     while dir.length > 1 {
       let root = dir as String
       if let existing = snapshots[root] { return existing }
-      if let data = Shared.read(Snapshot.name(root), as: Snapshot.self), data.root == root,
-        Date().timeIntervalSince(data.date) < 30
-      {
+      if let data = Snapshot.read(root) {
         snapshots[root] = data
         return data
       }
@@ -81,52 +64,41 @@ class FinderMenu: FIFinderSync {
   }
   override func requestBadgeIdentifier(for url: URL) {
     displayed[url] = ""
-    if let data = snapshots.values.filter({ url.path.hasPrefix($0.root + "/") }).max(by: {
-      $0.root.count < $1.root.count
-    }) {
-      set(url, data)
-    }
+    guard badgesEnabled else { return }
+    let path = url.path
+    let data = snapshots.values.filter { path == $0.root || path.hasPrefix($0.root + "/") }
+      .max { $0.root.count < $1.root.count }
+    set(url, data)
   }
   func set(_ url: URL, _ data: Snapshot?) {
-    var value = ""
-    if let data {
-      let key = String(url.path.dropFirst(data.root.count + 1))
-      value = data.states[key] ?? ""
-      if value.isEmpty && key.contains("/") {
-        var parent = (key as NSString).deletingLastPathComponent
-        while !parent.isEmpty {
-          if data.states[parent] == "Ignored" {
-            value = "Ignored"
-            break
-          }
-          parent = (parent as NSString).deletingLastPathComponent
-        }
-      }
-    }
-    if !value.isEmpty { value = badgeID + value }
+    let path = url.path
+    let badge = rootBadges[path] ?? data?.badge(for: path)
+    let value = badge.map { badgeID + $0 } ?? ""
     if displayed[url] != value {
       controller.setBadgeIdentifier(value, for: url)
       displayed[url] = value
     }
   }
   func update() {
-    if !watched.isEmpty { ensureMonitor() }
-    snapshots.removeAll()
-    let prefs = Preferences.saved
-    registerBadges(prefs)
-    let enabled = prefs.badges
-    var byFolder = [String: Snapshot]()
-    for url in watched {
-      _ = folder(url.path)
-      if enabled { byFolder[url.path] = snapshot(url.path) }
+    if !watched.isEmpty {
+      MonitorLauncher.ensureRunning(in: contents)
     }
-    for url in Array(displayed.keys) {
-      let parent = url.deletingLastPathComponent().path
-      if enabled, byFolder[parent] == nil, !watched.contains(where: { $0.path == parent }) {
-        _ = folder(parent)
-        byFolder[parent] = snapshot(parent)
+    snapshots.removeAll()
+    rootBadges.removeAll()
+    registerBadges(Preferences.saved)
+    let groups = Dictionary(grouping: displayed.keys) { $0.deletingLastPathComponent().path }
+    for path in Set(watched.map(\.path)).union(groups.keys) {
+      let items = groups[path] ?? []
+      let children =
+        badgesEnabled ? Set(items.filter(\.hasDirectoryPath).map(\.lastPathComponent)) : nil
+      let info = folder(path, children: children)
+      let data = badgesEnabled ? snapshot(path) : nil
+      if badgesEnabled, let roots = info?.repositories {
+        for root in roots {
+          rootBadges[root] = Snapshot.read(root, summaryOnly: true)?.badge(for: root)
+        }
       }
-      set(url, byFolder[parent])
+      for url in items { set(url, data) }
     }
   }
   override func menu(for menuKind: FIMenuKind) -> NSMenu? {
@@ -178,7 +150,15 @@ class FinderMenu: FIFinderSync {
     if let action = Action(rawValue: sender.tag),
       let target = FinderRequest.link(path: url.path, action: action)
     {
-      NSWorkspace.shared.open(target)
+      // Let the host activate only when the requested dialog or window is ready.
+      let config = NSWorkspace.OpenConfiguration()
+      config.activates = false
+      config.addsToRecentItems = false
+      NSWorkspace.shared.open(
+        [target], withApplicationAt: contents.deletingLastPathComponent(), configuration: config
+      ) { _, error in
+        if let error { NSLog("LehandGit Finder: %@", error.localizedDescription) }
+      }
     }
   }
 }
